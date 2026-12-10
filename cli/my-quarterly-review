@@ -79,6 +79,25 @@ if not JIRA_API_TOKEN or not JIRA_EMAIL or not JIRA_SITE:
     print("Error: JIRA_API_TOKEN, JIRA_EMAIL, and JIRA_SITE must be set.", file=sys.stderr)
     sys.exit(1)
 
+# Verify auth explicitly. /rest/api/3/search/jql returns 200 with empty results
+# for expired tokens (it silently degrades to anonymous scope), so a dead token
+# is indistinguishable from "no work done" unless we probe /myself.
+_cred = base64.b64encode(f"{JIRA_EMAIL}:{JIRA_API_TOKEN}".encode()).decode()
+try:
+    _req = urllib.request.Request(
+        f"https://{JIRA_SITE}/rest/api/3/myself",
+        headers={"Authorization": f"Basic {_cred}", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(_req) as _resp:
+        _me = json.loads(_resp.read())
+except urllib.error.HTTPError as e:
+    print(f"Error: Jira authentication failed (HTTP {e.code}).", file=sys.stderr)
+    print("Your JIRA_API_TOKEN has likely expired. Create a new one at:", file=sys.stderr)
+    print("  https://id.atlassian.com/manage-profile/security/api-tokens", file=sys.stderr)
+    print("Then update JIRA_API_TOKEN in ~/.env and rerun.", file=sys.stderr)
+    sys.exit(1)
+print(f"Authenticated to Jira as {_me.get('displayName', 'unknown')}", file=sys.stderr)
+
 
 def jira_search(jql, fields="summary,status,resolutiondate,customfield_10028,parent", max_results=100):
     url = f"https://{JIRA_SITE}/rest/api/3/search/jql"
@@ -119,6 +138,8 @@ for issue in closed_data.get("issues", []):
     })
 
 print(f"  Found {len(closed_tickets)} closed tickets ({total_points} story points)", file=sys.stderr)
+if not closed_tickets:
+    print("  WARNING: zero closed tickets for this quarter — verify JQL/assignee before trusting the draft.", file=sys.stderr)
 
 # Also fetch open/in-progress tickets for priorities
 open_tickets = []
