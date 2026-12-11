@@ -119,9 +119,12 @@ def get_jira_tickets():
 
 def macos_notify(title, message):
     """Send a macOS notification."""
+    def esc_applescript(s):
+        # Escape backslashes and double quotes for AppleScript string literals
+        return s.replace("\\", "\\\\").replace('"', '\\"')
     subprocess.run([
         "osascript", "-e",
-        f'display notification "{message}" with title "{title}"'
+        f'display notification "{esc_applescript(message)}" with title "{esc_applescript(title)}"'
     ], capture_output=True)
 
 

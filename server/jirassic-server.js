@@ -279,9 +279,19 @@ function broadcast(data) {
 function readBody(req) {
   return new Promise((resolve) => {
     let body = "";
-    req.on("data", (chunk) => (body += chunk));
+    req.on("data", (chunk) => {
+      body += chunk;
+      if (body.length > 1024 * 1024) {
+        req.destroy();
+        resolve(null);
+      }
+    });
     req.on("end", () => resolve(body));
   });
+}
+
+function isValidIssueKey(key) {
+  return typeof key === "string" && /^[A-Z][A-Z0-9]*-\d+$/.test(key.trim());
 }
 
 const server = http.createServer(async (req, res) => {
@@ -424,6 +434,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/api/jira/next-sprint") {
     try {
       const { key, sprintId, isEpic } = JSON.parse(await readBody(req));
+      if (!isValidIssueKey(key)) {
+        json({ error: "Invalid issue key" }, 400);
+        return;
+      }
       const email = process.env.JIRA_EMAIL;
       const token = process.env.JIRA_API_TOKEN;
       const auth = Buffer.from(`${email}:${token}`).toString("base64");
@@ -546,10 +560,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/api/jira/update") {
     try {
       const { key, fields } = JSON.parse(await readBody(req));
+      if (!isValidIssueKey(key)) {
+        json({ error: "Invalid issue key" }, 400);
+        return;
+      }
       const email = process.env.JIRA_EMAIL;
       const token = process.env.JIRA_API_TOKEN;
       const auth = Buffer.from(`${email}:${token}`).toString("base64");
-      const resp = await fetch(`https://${JIRA_SITE}/rest/api/3/issue/${key}`, {
+      const resp = await fetch(`https://${JIRA_SITE}/rest/api/3/issue/${encodeURIComponent(key)}`, {
         method: "PUT",
         headers: {
           Authorization: `Basic ${auth}`,
@@ -592,10 +610,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/api/jira/transition") {
     try {
       const { key, transitionId } = JSON.parse(await readBody(req));
+      if (!isValidIssueKey(key)) {
+        json({ error: "Invalid issue key" }, 400);
+        return;
+      }
       const email = process.env.JIRA_EMAIL;
       const token = process.env.JIRA_API_TOKEN;
       const auth = Buffer.from(`${email}:${token}`).toString("base64");
-      const resp = await fetch(`https://${JIRA_SITE}/rest/api/3/issue/${key}/transitions`, {
+      const resp = await fetch(`https://${JIRA_SITE}/rest/api/3/issue/${encodeURIComponent(key)}/transitions`, {
         method: "POST",
         headers: {
           Authorization: `Basic ${auth}`,
@@ -620,6 +642,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/api/jira/link") {
     try {
       const { fromKey, toKey } = JSON.parse(await readBody(req));
+      if (!isValidIssueKey(fromKey) || !isValidIssueKey(toKey)) {
+        json({ error: "Invalid issue key" }, 400);
+        return;
+      }
       const email = process.env.JIRA_EMAIL;
       const token = process.env.JIRA_API_TOKEN;
       const auth = Buffer.from(`${email}:${token}`).toString("base64");
@@ -711,15 +737,8 @@ const server = http.createServer(async (req, res) => {
       }
     } catch {}
 
-    // Mask tokens — show first 8 + last 4 chars
-    const mask = (val) => {
-      if (!val || val.length < 16) return val ? "***" : "";
-      return val.slice(0, 8) + "..." + val.slice(-4);
-    };
-
     json({
       JIRA_EMAIL: envVars.JIRA_EMAIL || "",
-      JIRA_API_TOKEN: mask(envVars.JIRA_API_TOKEN),
       JIRA_API_TOKEN_SET: !!envVars.JIRA_API_TOKEN,
       JIRA_SITE: envVars.JIRA_SITE || process.env.JIRA_SITE || "redhat.atlassian.net",
       GWS_NAME: envVars.GWS_NAME || process.env.GWS_NAME || "",
@@ -737,11 +756,27 @@ const server = http.createServer(async (req, res) => {
       const updates = JSON.parse(await readBody(req));
       const envFile = path.join(process.env.HOME, ".env");
 
+      // Whitelist of env vars the config page is allowed to touch
+      const ALLOWED_KEYS = new Set([
+        "JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_SITE", "GWS_NAME",
+        "TRIAGE_SPRINTS", "TRIAGE_NOTIFICATIONS", "TRIAGE_PROJECT",
+        "TRIAGE_DAYS", "TRIAGE_BOARD",
+      ]);
+
       let lines = [];
       try { lines = fs.readFileSync(envFile, "utf8").split("\n"); } catch {}
 
       for (const [key, value] of Object.entries(updates)) {
+        if (!ALLOWED_KEYS.has(key)) continue; // ignore unknown keys
         if (!value && value !== "") continue; // skip undefined
+        // Reject values that could escape the double-quoted shell format in
+        // ~/.env (which is sourced by the shell at startup): quotes,
+        // backticks, $, backslashes, and newlines are never legitimate here
+        if (typeof value !== "string" && typeof value !== "number") continue;
+        if (/["`\n\r\\$]/.test(String(value))) {
+          json({ error: `Invalid value for ${key}: quotes, $, backticks, backslashes and newlines are not allowed` }, 400);
+          return;
+        }
         const pattern = new RegExp("^export\\s+" + key + "=");
         const idx = lines.findIndex((l) => pattern.test(l));
         const newLine = 'export ' + key + '="' + value + '"';
@@ -929,6 +964,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.on("upgrade", (req, socket, head) => {
+  // Only allow same-origin (localhost) connections — reject anything else
+  const origin = req.headers.origin;
+  if (origin && !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+    socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+    socket.destroy();
+    return;
+  }
   wss.handleUpgrade(req, socket, head, (ws) => {
     wss.emit("connection", ws, req);
   });
@@ -1168,7 +1210,7 @@ function getConfigHTML() {
       document.getElementById('cfg-days').value = config.TRIAGE_DAYS || '7';
 
       if (config.JIRA_API_TOKEN_SET) {
-        document.getElementById('jira-token').placeholder = 'Token set (' + config.JIRA_API_TOKEN + ')';
+        document.getElementById('jira-token').placeholder = 'Token is set — paste a new one to replace';
       }
 
       // Red Hat org-specific token warning
@@ -2994,7 +3036,7 @@ function getDashboardHTML() {
           const epicStatusHidden = ['backlog', 'to do', 'new', ''].includes(info.status.toLowerCase());
           const epicStatusCell = epicStatusHidden
             ? '<td class="editable-status" data-key="' + esc(info.key) + '" data-is-epic="true" style="cursor:pointer;min-width:3rem" title="Click to set status">—</td>'
-            : '<td class="editable-status" data-key="' + esc(info.key) + '" data-is-epic="true" style="cursor:pointer"><span class="badge status-' + sc + '">' + esc(info.status) + '</span></td>';
+            : '<td class="editable-status" data-key="' + esc(info.key) + '" data-is-epic="true" style="cursor:pointer"><span class="badge status-' + esc(sc) + '">' + esc(info.status) + '</span></td>';
           rows += '<tr class="epic-row" data-toggle-epic="' + eid + '"><td><span class="epic-arrow" id="arrow-' + eid + '">\\u25B6</span>' + jiraLink(info.key) + '<span class="badge epic">EPIC</span><button class="move-btn" data-comment="' + esc(info.key) + '" title="Add comment">Comment</button></td><td class="editable-summary" data-key="' + esc(info.key) + '" data-summary="' + esc(info.summary) + '" style="cursor:pointer">' + esc(info.summary) + ' <span style="color:#484f58;font-size:0.8rem">(' + childCount + ')</span></td>' + epicStatusCell + '<td class="editable-priority" data-key="' + esc(info.key) + '" style="cursor:pointer">' + esc(info.priority) + '</td><td>' + epicSPDisplay + '</td>' + (showSprint ? '<td></td>' : '') + '</tr>';
         } else {
           const allTicketInfo = (DATA?.tickets || []).find(t => t.key === key);
@@ -3019,7 +3061,7 @@ function getDashboardHTML() {
           const isClosed = c.status === 'Closed' || c.status === 'Done';
           const closedClass = isClosed ? ' ticket-closed' : '';
           const spDisplay = c.story_points ? c.story_points : '<span class="sp-warn" title="No story points set">⚠️</span>';
-          rows += '<tr class="epic-child ' + eid + closedClass + '" style="display:none"><td>' + jiraLink(c.key) + '<button class="move-btn" data-comment="' + esc(c.key) + '" title="Add comment">Comment</button>' + (isClosed ? '' : '<button class="move-btn" data-move="' + esc(c.key) + '" title="Change sprint">Sprint</button><button class="move-btn" data-dup="' + esc(c.key) + '" title="Duplicate ticket">Duplicate</button>') + '</td><td class="editable-summary" data-key="' + esc(c.key) + '" data-summary="' + esc(c.summary) + '" style="cursor:pointer">' + esc(c.summary) + '</td><td class="editable-status" data-key="' + esc(c.key) + '" style="cursor:pointer"><span class="badge status-' + sc + '">' + esc(c.status) + '</span></td><td class="editable-priority" data-key="' + esc(c.key) + '" style="cursor:pointer">' + esc(c.priority) + '</td><td class="editable-sp" data-key="' + esc(c.key) + '" style="cursor:pointer">' + spDisplay + '</td>' + (showSprint ? '<td style="font-size:0.8rem;color:var(--text-muted)">' + esc(sprintLabel(c)) + '</td>' : '') + '</tr>';
+          rows += '<tr class="epic-child ' + eid + closedClass + '" style="display:none"><td>' + jiraLink(c.key) + '<button class="move-btn" data-comment="' + esc(c.key) + '" title="Add comment">Comment</button>' + (isClosed ? '' : '<button class="move-btn" data-move="' + esc(c.key) + '" title="Change sprint">Sprint</button><button class="move-btn" data-dup="' + esc(c.key) + '" title="Duplicate ticket">Duplicate</button>') + '</td><td class="editable-summary" data-key="' + esc(c.key) + '" data-summary="' + esc(c.summary) + '" style="cursor:pointer">' + esc(c.summary) + '</td><td class="editable-status" data-key="' + esc(c.key) + '" style="cursor:pointer"><span class="badge status-' + esc(sc) + '">' + esc(c.status) + '</span></td><td class="editable-priority" data-key="' + esc(c.key) + '" style="cursor:pointer">' + esc(c.priority) + '</td><td class="editable-sp" data-key="' + esc(c.key) + '" style="cursor:pointer">' + spDisplay + '</td>' + (showSprint ? '<td style="font-size:0.8rem;color:var(--text-muted)">' + esc(sprintLabel(c)) + '</td>' : '') + '</tr>';
         }
         const epicKeyForAdd = info ? info.key : key;
         const epicSummaryForAdd = info ? info.summary : (parentCache[key]?.summary || (DATA?.tickets || []).find(t => t.key === key)?.summary || '');
@@ -3037,7 +3079,7 @@ function getDashboardHTML() {
           const isClosed = t.status === 'Closed' || t.status === 'Done';
           const closedClass = isClosed ? ' ticket-closed' : '';
           const spDisplay = t.story_points ? t.story_points : '<span class="sp-warn" title="No story points set">⚠️</span>';
-          rows += '<tr class="epic-child ' + sid + closedClass + '" style="display:none"><td>' + jiraLink(t.key) + '<button class="move-btn" data-comment="' + esc(t.key) + '" title="Add comment">Comment</button>' + (isClosed ? '' : '<button class="move-btn" data-move="' + esc(t.key) + '" title="Change sprint">Sprint</button><button class="move-btn" data-set-epic="' + esc(t.key) + '" title="Add to epic">Epic</button><button class="move-btn" data-dup="' + esc(t.key) + '" title="Duplicate ticket">Duplicate</button>') + '</td><td class="editable-summary" data-key="' + esc(t.key) + '" data-summary="' + esc(t.summary) + '" style="cursor:pointer">' + esc(t.summary) + '</td><td class="editable-status" data-key="' + esc(t.key) + '" style="cursor:pointer"><span class="badge status-' + sc + '">' + esc(t.status) + '</span></td><td class="editable-priority" data-key="' + esc(t.key) + '" style="cursor:pointer">' + esc(t.priority) + '</td><td class="editable-sp" data-key="' + esc(t.key) + '" style="cursor:pointer">' + spDisplay + '</td>' + (showSprint ? '<td style="font-size:0.8rem;color:var(--text-muted)">' + esc(sprintLabel(t)) + '</td>' : '') + '</tr>';
+          rows += '<tr class="epic-child ' + sid + closedClass + '" style="display:none"><td>' + jiraLink(t.key) + '<button class="move-btn" data-comment="' + esc(t.key) + '" title="Add comment">Comment</button>' + (isClosed ? '' : '<button class="move-btn" data-move="' + esc(t.key) + '" title="Change sprint">Sprint</button><button class="move-btn" data-set-epic="' + esc(t.key) + '" title="Add to epic">Epic</button><button class="move-btn" data-dup="' + esc(t.key) + '" title="Duplicate ticket">Duplicate</button>') + '</td><td class="editable-summary" data-key="' + esc(t.key) + '" data-summary="' + esc(t.summary) + '" style="cursor:pointer">' + esc(t.summary) + '</td><td class="editable-status" data-key="' + esc(t.key) + '" style="cursor:pointer"><span class="badge status-' + esc(sc) + '">' + esc(t.status) + '</span></td><td class="editable-priority" data-key="' + esc(t.key) + '" style="cursor:pointer">' + esc(t.priority) + '</td><td class="editable-sp" data-key="' + esc(t.key) + '" style="cursor:pointer">' + spDisplay + '</td>' + (showSprint ? '<td style="font-size:0.8rem;color:var(--text-muted)">' + esc(sprintLabel(t)) + '</td>' : '') + '</tr>';
         }
         rows += '<tr class="epic-child ' + sid + '" style="display:none"><td colspan="' + colSpan + '" style="padding-left:2.5rem"><button class="add-btn" data-add-task="">+ Add Task</button></td></tr>';
       }
@@ -3504,7 +3546,7 @@ function notifyNewActionItems(data) {
   knownActionItemHashes = currentHashes;
 }
 
-server.listen(PORT, () => {
+server.listen(PORT, "127.0.0.1", () => {
   console.log(`Jirassic: http://localhost:${PORT}`);
 
   // Auto-refresh every 60 seconds
